@@ -18,6 +18,7 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -352,11 +353,41 @@ class Gestion(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(corps)
 
+    def do_GET(self):
+        try:
+            self._get()
+        except Exception:
+            self._plantage()
+
+    def do_POST(self):
+        try:
+            self._post()
+        except Exception:
+            self._plantage()
+
+    def _plantage(self):
+        """Erreur imprévue : écrite dans app.log ET affichée, au lieu d'une page « ne fonctionne pas »."""
+        detail = traceback.format_exc()
+        sys.stderr.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] erreur sur {self.command} {urlparse(self.path).path}\n{detail}")
+        sys.stderr.flush()
+        try:
+            if urlparse(self.path).path.startswith("/api/"):
+                return self._envoyer(500, {"erreur": "Erreur interne : " + detail.strip().splitlines()[-1]})
+            page = ("<!doctype html><meta charset=utf-8><title>Suivi Loyers — erreur</title>"
+                    "<body style='font:14px -apple-system,sans-serif;max-width:760px;margin:40px auto;padding:0 16px'>"
+                    "<h2>Suivi Loyers a rencontré une erreur</h2><p>Copie le texte ci-dessous et envoie-le pour la corriger "
+                    "(il ne contient aucun mot de passe) :</p><pre style='white-space:pre-wrap;background:#f4f5f8;"
+                    "padding:14px;border-radius:10px'>" + detail.replace("&", "&amp;").replace("<", "&lt;")
+                    + f"\nPython {sys.version.split()[0]} · version {VERSION}</pre></body>")
+            self._envoyer(500, page.encode(), "text/html; charset=utf-8")
+        except Exception:
+            pass
+
     def _autorise(self):
         q = parse_qs(urlparse(self.path).query)
         return secrets.compare_digest(self.headers.get("X-Jeton") or (q.get("t") or [""])[0], JETON)
 
-    def do_GET(self):
+    def _get(self):
         global derniere_activite
         u = urlparse(self.path)
         if u.path == "/api/bonjour":
@@ -368,8 +399,16 @@ class Gestion(BaseHTTPRequestHandler):
                 return self._envoyer(200, f.read(), "image/png")
         if u.path in ("/", "/index.html"):
             if not self._autorise():
-                return self._envoyer(403, "Lance Suivi Loyers (python3 serveur.py) pour ouvrir l'interface.".encode(),
-                                     "text/plain; charset=utf-8")
+                # ancien onglet ou favori sans jeton : on renvoie vers la bonne adresse, mais seulement si la
+                # requête vise bien cet ordinateur (protection contre les sites qui se font passer pour 127.0.0.1)
+                hote = (self.headers.get("Host") or "").split(":")[0]
+                if hote in ("127.0.0.1", "localhost"):
+                    self.send_response(302)
+                    self.send_header("Location", "/?t=" + JETON)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                return self._envoyer(403, "Ouvre Suivi Loyers depuis l'application.".encode(), "text/plain; charset=utf-8")
             html = open(os.path.join(RES, "index.html"), "rb").read().replace(b"@JETON@", JETON.encode())
             return self._envoyer(200, html, "text/html; charset=utf-8")
         if not self._autorise():
@@ -389,7 +428,7 @@ class Gestion(BaseHTTPRequestHandler):
                                      {"Content-Disposition": f'inline; filename="{os.path.basename(fiche["fichier"])}"'})
         self._envoyer(404, {"erreur": "introuvable"})
 
-    def do_POST(self):
+    def _post(self):
         global derniere_activite
         if not self._autorise():
             return self._envoyer(403, {"erreur": "interdit"})
@@ -494,6 +533,8 @@ if __name__ == "__main__":
     os.close(fd)
     threading.Thread(target=surveiller_boite, daemon=True).start()
     threading.Thread(target=arret_auto, args=(serveur,), daemon=True).start()
+    print(f"Démarrage : Python {sys.version.split()[0]} ({sys.executable}), programme {VERSION_AFFICHEE}, "
+          f"port {serveur.server_address[1]}", flush=True)
     ouvrir(f"http://127.0.0.1:{serveur.server_address[1]}/?t={JETON}")
     try:
         serveur.serve_forever()
